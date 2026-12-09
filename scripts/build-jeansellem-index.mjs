@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import { XMLParser } from "fast-xml-parser";
 import * as cheerio from "cheerio";
 
@@ -10,8 +11,9 @@ const ONLY_PATH_PREFIX = "/jeansellem/";
 
 const LIMIT = null;
 const MAX_CHARS_PER_RECORD = 120000;
-const CONCURRENCY = 8;
-const FETCH_TIMEOUT_MS = 25000;
+const CONCURRENCY = 2;
+const FETCH_TIMEOUT_MS = 60000;
+const FETCH_ATTEMPTS = 3;
 
 function sha10(s) {
   return crypto
@@ -299,31 +301,38 @@ function readViewerConfigData($, $block) {
   return { raw: "", obj: {} };
 }
 
-function fetchText(url) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS);
-
-  return fetch(url, {
-    signal: controller.signal,
-    headers: {
-      "user-agent": "rll-search-index-bot/2.0 (+github actions)",
-      accept:
-        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    },
-  })
-    .then((res) => {
-      if (!res.ok) throw new Error(`HTTP ${res.status} for ${url}`);
-      return res.text();
-    })
-    .catch((e) => {
-      if (e?.name === "AbortError") {
-        throw new Error(`Timeout ${FETCH_TIMEOUT_MS}ms for ${url}`);
+async function fetchText(url) {
+  for (let attempt = 1; ; attempt++) {
+    const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS);
+    let status;
+    try {
+      const response = await fetch(url, {
+        signal,
+        headers: {
+          "user-agent": "rll-search-index-bot/2.0 (+github actions)",
+          accept:
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        },
+      });
+      if (!response.ok) {
+        status = response.status;
+        await response.body?.cancel();
+        throw new Error(`HTTP ${status}`);
       }
-      throw e;
-    })
-    .finally(() => {
-      clearTimeout(timer);
-    });
+      return await response.text();
+    } catch (error) {
+      const reason = signal.aborted
+        ? `Timeout ${FETCH_TIMEOUT_MS}ms`
+        : error.message;
+      const retryable =
+        status === undefined || status === 408 || status === 429 || status >= 500;
+      if (!retryable || attempt === FETCH_ATTEMPTS) {
+        throw new Error(`${reason} for ${url}`, { cause: error });
+      }
+      console.warn(`Retry ${attempt}/${FETCH_ATTEMPTS - 1}: ${reason} for ${url}`);
+      await delay(1000 * 2 ** (attempt - 1));
+    }
+  }
 }
 
 async function fetchSitemapUrls() {
@@ -347,7 +356,8 @@ async function fetchSitemapUrls() {
     })
     .sort();
 
-  return LIMIT ? filtered.slice(0, LIMIT) : filtered;
+  const unique = [...new Set(filtered)];
+  return LIMIT ? unique.slice(0, LIMIT) : unique;
 }
 
 function pLimit(concurrency) {
@@ -552,12 +562,34 @@ function extractPageRecord($, url, fallbackTitle) {
   });
 }
 
+function validateIndex(records, previousIndexPath) {
+  if (!records.length) throw new Error("The new index is empty.");
+  if (!fs.existsSync(previousIndexPath)) return;
+
+  const previous = fs.readFileSync(previousIndexPath, "utf8");
+  const match = previous.match(/^window\.__RLL_INDEX__ = (\[[^\r\n]*\]);$/m);
+  if (!match) throw new Error("Cannot read the previously published index.");
+
+  const pageUrl = (record) => record.url.split("#", 1)[0];
+  const currentPages = new Set(records.map(pageUrl));
+  const previousPages = new Set(JSON.parse(match[1]).map(pageUrl));
+  const missingPages = [...previousPages].filter((url) => !currentPages.has(url));
+  if (missingPages.length) {
+    throw new Error(
+      `${missingPages.length} previously indexed archive pages are missing:\n` +
+        missingPages.join("\n")
+    );
+  }
+}
+
 async function main() {
   const urls = await fetchSitemapUrls();
+  if (!urls.length) throw new Error("The sitemap contains no archive URLs.");
   console.log(`Sitemap URLs (/jeansellem): ${urls.length}`);
 
   const limit = pLimit(CONCURRENCY);
   const records = [];
+  const failedUrls = [];
 
   let done = 0;
   const total = urls.length;
@@ -583,7 +615,8 @@ async function main() {
           viewerRecords.forEach((r) => records.push(r));
           if (pageRecord) records.push(pageRecord);
         } catch (e) {
-          console.error(`Skip ${url}: ${e.message}`);
+          failedUrls.push(url);
+          console.error(`Failed to index ${url}: ${e.message}`);
         } finally {
           done++;
           if (done % 20 === 0 || done === total) {
@@ -594,6 +627,10 @@ async function main() {
     )
   );
 
+  if (failedUrls.length) {
+    throw new Error(`Index unchanged: ${failedUrls.length} archive URLs failed.`);
+  }
+
   records.sort((a, b) => {
     const u = (a.url || "").localeCompare(b.url || "");
     if (u !== 0) return u;
@@ -601,20 +638,19 @@ async function main() {
   });
 
   const outDir = path.resolve("docs");
-  fs.mkdirSync(outDir, { recursive: true });
-
   const outJs = path.join(outDir, "index-jeansellem.js");
+  validateIndex(records, outJs);
+
+  const builtAt = new Date().toISOString();
   const payload = `/* AUTO-GENERATED — DO NOT EDIT
 Source: ${SITEMAP_URL}
-Built: ${new Date().toISOString()}
+Built: ${builtAt}
 */
 window.__RLL_INDEX__ = ${JSON.stringify(records)};
 `;
 
-  fs.writeFileSync(outJs, payload, "utf8");
-
   const meta = {
-    built_at: new Date().toISOString(),
+    built_at: builtAt,
     site_root: SITE_ROOT,
     sitemap: SITEMAP_URL,
     count: records.length,
@@ -624,11 +660,18 @@ window.__RLL_INDEX__ = ${JSON.stringify(records)};
     }, {}),
   };
 
-  fs.writeFileSync(
-    path.join(outDir, "index-meta.json"),
-    JSON.stringify(meta, null, 2),
-    "utf8"
-  );
+  fs.mkdirSync(outDir, { recursive: true });
+  const staging = fs.mkdtempSync(path.join(outDir, ".index-"));
+  try {
+    const stagedIndex = path.join(staging, "index-jeansellem.js");
+    const stagedMeta = path.join(staging, "index-meta.json");
+    fs.writeFileSync(stagedIndex, payload, "utf8");
+    fs.writeFileSync(stagedMeta, JSON.stringify(meta, null, 2), "utf8");
+    fs.renameSync(stagedIndex, outJs);
+    fs.renameSync(stagedMeta, path.join(outDir, "index-meta.json"));
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
 
   console.log(`Wrote: ${outJs} (${records.length} records)`);
 }

@@ -61,7 +61,5 @@ jobs:
 
           git commit -m "Update jeansellem index"
 
-          # ✅ évite les erreurs si quelqu’un a push entre temps
-          git pull --rebase origin main
-
+          # Refuse to publish an index built against an outdated main branch.
           git push origin HEAD:main
