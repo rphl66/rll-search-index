@@ -546,9 +546,16 @@ function extractViewerRecords($, url, fallbackTitle) {
 
 function extractPageRecord($, url, fallbackTitle) {
   const blocks = $(".sqs-block-content");
-  const content = blocks.length
-    ? cleanText(blocks.text())
-    : cleanText($("main").text());
+  const source = blocks.length ? blocks : $("main");
+  const petition = source.find("#msj-petition-archive-v7");
+  let content;
+  if (petition.length) {
+    const readablePetition = petition.clone();
+    readablePetition.find("style, script, .msj-lang-switch").remove();
+    content = htmlToText(readablePetition.html());
+  } else {
+    content = cleanText(source.text());
+  }
 
   if (!content || content.length < 80) return null;
 
